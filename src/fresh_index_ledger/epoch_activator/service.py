@@ -1,7 +1,8 @@
-"""Service facade for front-depot atomic epoch activation, scheduling, and pointer queries."""
+"""Service facade for front-depot atomic epoch activation, scheduling, pointer queries, and cutover snapshots."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fresh_index_ledger.core.epoch_db import (
@@ -12,12 +13,18 @@ from fresh_index_ledger.core.epoch_db import (
     parse_iso_utc,
 )
 
-from .contracts import EpochActivationReceipt, EpochCandidate, EpochPointerState
+from .contracts import (
+    EpochActivationReceipt,
+    EpochCandidate,
+    EpochPointerState,
+    LockedEpochSnapshot,
+)
 from .epoch_switch_guard import (
     detect_window_conflicts,
     execute_atomic_epoch_switch,
     validate_epoch_interval,
 )
+from .snapshot import load_locked_epoch_snapshot
 
 
 class EpochActivatorService:
@@ -27,8 +34,33 @@ class EpochActivatorService:
         self.store = store
 
     def activate_epoch(self, candidate: EpochCandidate) -> EpochActivationReceipt:
-        """Promote a candidate epoch to active under overlap and optimistic version locks."""
+        """Promote a candidate epoch to active under overlap and optimistic version locks.
+
+        The cutover transaction adjudicates and materializes cross-generation tombstone
+        inheritance, preserves the monotonic tombstone version, and persists a signed
+        receipt so same-batch retries replay idempotently.
+        """
         return execute_atomic_epoch_switch(self.store, candidate)
+
+    def lock_epoch_snapshot(self, depot_id: str) -> LockedEpochSnapshot | None:
+        """Pin pointer + segment catalog + active tombstones to one consistent WAL snapshot."""
+        return load_locked_epoch_snapshot(self.store, depot_id)
+
+    def get_activation_receipt(
+        self, depot_id: str, epoch_id: str
+    ) -> EpochActivationReceipt | None:
+        """Load the persisted signed generation-switch receipt for a batch activation."""
+        with self.store.read_session() as conn:
+            row = conn.execute(
+                """
+                SELECT receipt_json FROM epoch_activation_receipts
+                WHERE depot_id = ? AND epoch_id = ?
+                """,
+                (depot_id, epoch_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return EpochActivationReceipt.from_dict(json.loads(row["receipt_json"]))
 
     def stage_scheduled_epoch(self, candidate: EpochCandidate) -> dict[str, Any]:
         """Reserve a future half-open effective window without flipping the active pointer."""

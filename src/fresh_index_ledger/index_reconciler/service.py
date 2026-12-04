@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
-from fresh_index_ledger.core.epoch_db import EpochLedgerStore, LedgerError
+from fresh_index_ledger.core.epoch_db import EpochLedgerStore, LedgerError, read_segment_verified
+from fresh_index_ledger.epoch_activator.contracts import LockedEpochSnapshot
 from fresh_index_ledger.epoch_activator.service import EpochActivatorService
+from fresh_index_ledger.epoch_activator.snapshot import load_locked_epoch_snapshot
 from fresh_index_ledger.inverted_segmenter.service import InvertedSegmentService
 from fresh_index_ledger.shard_rollback.service import ShardRollbackService
 from fresh_index_ledger.stockout_revoker.service import StockoutRevokerService
@@ -35,14 +38,27 @@ class IndexReconcilerService:
         depot_id: str,
         physical_skus: list[dict[str, Any]] | tuple[DepotInventoryTruth, ...],
         as_of_ts: str,
+        snapshot: LockedEpochSnapshot | None = None,
     ) -> ReconciliationReceipt:
-        """Compute, sign, and persist a reconciliation receipt for the depot's active epoch."""
-        pointer = self._epochs.get_active_pointer(depot_id)
-        if pointer is None:
-            raise LedgerError(f"Cannot reconcile depot {depot_id}: no active epoch found")
+        """Compute, sign, and persist a reconciliation receipt for the depot's active epoch.
 
-        segment_payload = self._segments.load_segment_payload(pointer.active_segment_id)
-        tombstone_set = self._revoker.get_active_tombstones(depot_id, pointer.active_epoch_id)
+        The comparison reads pointer, segment catalog, and tombstones from one pinned WAL
+        snapshot (or reuses a caller-supplied snapshot shared with a concurrent search), so the
+        receipt is bound to the exact same snapshot identity as search results.
+        """
+        if snapshot is None:
+            snapshot = load_locked_epoch_snapshot(self.store, depot_id)
+        if snapshot is None:
+            raise LedgerError(f"Cannot reconcile depot {depot_id}: no active epoch found")
+        if snapshot.depot_id != depot_id:
+            raise LedgerError(
+                f"Snapshot depot {snapshot.depot_id} does not match reconcile depot {depot_id}"
+            )
+
+        segment_payload = read_segment_verified(
+            Path(snapshot.segment_path), snapshot.segment_sha256
+        )
+        revoked_skus = snapshot.revoked_sku_ids
 
         truth_items: list[DepotInventoryTruth] = []
         for row in physical_skus:
@@ -60,14 +76,15 @@ class IndexReconcilerService:
 
         receipt = reconcile_segment_against_wms(
             depot_id=depot_id,
-            epoch_id=pointer.active_epoch_id,
-            segment_id=pointer.active_segment_id,
-            fingerprint=pointer.fingerprint,
+            epoch_id=snapshot.epoch_id,
+            segment_id=snapshot.segment_id,
+            fingerprint=snapshot.fingerprint,
             segment_payload=segment_payload,
-            revoked_skus=tombstone_set.revoked_sku_ids,
+            revoked_skus=revoked_skus,
             physical_truth=tuple(truth_items),
             as_of_ts=as_of_ts,
             config=self.store.config,
+            snapshot_id=snapshot.snapshot_id,
         )
 
         with self.store.write_transaction() as conn:
@@ -108,6 +125,7 @@ class IndexReconcilerService:
             revoked_count=receipt.revoked_count,
             status=receipt.status,
             discrepancies=receipt.discrepancies,
+            snapshot_id=receipt.snapshot_id,
         )
         return expected == receipt.receipt_signature
 

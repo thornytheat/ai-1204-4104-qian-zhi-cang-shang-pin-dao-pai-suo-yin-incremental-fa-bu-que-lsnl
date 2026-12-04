@@ -16,8 +16,15 @@ from fresh_index_ledger.core.epoch_db import (
     StaleEpochCommitError,
     load_depot_config,
 )
-from fresh_index_ledger.depot_delta_ingest.contracts import IngestBatchRequest
+from fresh_index_ledger.depot_delta_ingest.contracts import (
+    EffectiveWindow,
+    IngestBatchRequest,
+    SkuDeltaEvent,
+)
 from fresh_index_ledger.epoch_activator.contracts import EpochCandidate
+from fresh_index_ledger.epoch_activator.inheritance import (
+    verify_activation_receipt_signature,
+)
 from fresh_index_ledger.inverted_segmenter.contracts import SegmentBuildRequest
 from fresh_index_ledger.posting_query_engine.contracts import DepotSearchRequest
 from fresh_index_ledger.shard_rollback.contracts import RollbackDirective
@@ -233,6 +240,183 @@ def _open_app(db_path: str, segment_dir: str, config_path: str | None) -> Ledger
     return LedgerApplication(store)
 
 
+def run_cutover_demo() -> dict[str, Any]:
+    """Replay the cross-generation cutover scenario and deliver the adjudicated switch receipt.
+
+    Old generation has two unresolved real-time cancellations at the instant the new batch goes
+    live: SKU-FISH-502 has no newer batch evidence (build lag -> inherited, stays suppressed),
+    while SKU-BERRY-204 is replenished by the new batch with an event strictly newer than its
+    cancellation (adjudicated release -> searchable again). The same batch activation is retried
+    to prove idempotent receipt replay, and search/reconcile are checked against one snapshot id.
+    """
+    cfg = load_depot_config(_repo_root() / "configs" / "depot_index.json")
+    depot_id = "SH-PD-CUTOVER"
+
+    with tempfile.TemporaryDirectory(prefix="fresh_cutover_") as tmp:
+        tmp_path = Path(tmp)
+        store = EpochLedgerStore(tmp_path / "cutover.sqlite3", tmp_path / "segments", config=cfg)
+        app = LedgerApplication(store)
+
+        def delta(
+            sku_id: str,
+            title: str,
+            event_ts: str,
+            stock_qty: int,
+            sequence_no: int,
+            category: str,
+            price_cents: int,
+        ) -> SkuDeltaEvent:
+            return SkuDeltaEvent(
+                event_id=f"evt-cut-{sku_id}-{sequence_no}",
+                depot_id=depot_id,
+                sku_id=sku_id,
+                sku_code=sku_id,
+                op="upsert",
+                sequence_no=sequence_no,
+                title=title,
+                category=category,
+                tags=("冷链", "鲜达"),
+                price_cents=price_cents,
+                stock_qty=stock_qty,
+                shelf_life_minutes=1680 if "BERRY" in sku_id else 720,
+                event_ts=event_ts,
+                price_effective_ts=event_ts,
+                window=EffectiveWindow("2026-12-04T08:00:00Z", "2026-12-04T22:00:00Z"),
+            )
+
+        seg_old = app.segmenter.build_segment(
+            SegmentBuildRequest(
+                depot_id=depot_id,
+                epoch_id="ep-cutover-old",
+                snapshot_cutoff_ts="2026-12-04T08:00:00Z",
+                delta_events=(
+                    delta("SKU-FISH-502", "冰鲜挪威三文鱼切片 200g 刺身级", "2026-12-04T07:56:00Z", 12, 104, "海鲜水产", 5990),
+                    delta("SKU-BERRY-204", "丹东红颜草莓 300g 精选大果", "2026-12-04T07:54:00Z", 18, 102, "时令水果", 3190),
+                ),
+            )
+        ).manifest
+        old_receipt = app.activator.activate_epoch(
+            EpochCandidate(
+                depot_id,
+                "ep-cutover-old",
+                seg_old.segment_id,
+                "2026-12-04T08:00:00Z",
+                "2026-12-04T12:00:00Z",
+                0,
+                "2026-12-04T08:00:00Z",
+            )
+        )
+
+        app.revoker.revoke_batch(
+            depot_id,
+            [
+                {
+                    "notice_id": "cut-rev-fish",
+                    "sku_id": "SKU-FISH-502",
+                    "reason": "order_cancel_shortage",
+                    "remaining_qty": 0,
+                    "order_id": "ORD-CUT-8821",
+                    "sequence_no": 301,
+                    "reported_ts": "2026-12-04T11:10:00Z",
+                },
+                {
+                    "notice_id": "cut-rev-berry",
+                    "sku_id": "SKU-BERRY-204",
+                    "reason": "stockout",
+                    "remaining_qty": 1,
+                    "order_id": "ORD-CUT-8829",
+                    "sequence_no": 302,
+                    "reported_ts": "2026-12-04T10:30:00Z",
+                },
+            ],
+        )
+
+        seg_new = app.segmenter.build_segment(
+            SegmentBuildRequest(
+                depot_id=depot_id,
+                epoch_id="ep-cutover-new",
+                snapshot_cutoff_ts="2026-12-04T12:00:00Z",
+                delta_events=(
+                    delta(
+                        "SKU-BERRY-204",
+                        "丹东红颜草莓 300g 午间补货批",
+                        "2026-12-04T11:53:00Z",
+                        25,
+                        202,
+                        "时令水果",
+                        3190,
+                    ),
+                ),
+                parent_segment_id=seg_old.segment_id,
+            )
+        ).manifest
+        candidate = EpochCandidate(
+            depot_id,
+            "ep-cutover-new",
+            seg_new.segment_id,
+            "2026-12-04T12:00:00Z",
+            "2026-12-04T16:00:00Z",
+            1,
+            "2026-12-04T12:00:00Z",
+        )
+        receipt = app.activator.activate_epoch(candidate)
+        retry_receipt = app.activator.activate_epoch(candidate)
+
+        berry_search = app.query_engine.search_depot(
+            DepotSearchRequest(depot_id, "红颜草莓", "2026-12-04T12:10:00Z", top_k=5, use_cache=False)
+        )
+        fish_search = app.query_engine.search_depot(
+            DepotSearchRequest(depot_id, "挪威三文鱼", "2026-12-04T12:10:00Z", top_k=5, use_cache=False)
+        )
+        wms_truth = [
+            {"sku_id": "SKU-BERRY-204", "sellable_qty": 25, "price_cents": 3190, "shelf_life_minutes": 1680},
+            {"sku_id": "SKU-FISH-502", "sellable_qty": 0, "price_cents": 5990, "shelf_life_minutes": 720},
+        ]
+        reconcile_receipt = app.reconciler.reconcile_depot(depot_id, wms_truth, "2026-12-04T12:10:00Z")
+
+    return {
+        "mode": "cutover-demo",
+        "depot_id": depot_id,
+        "old_epoch": old_receipt.epoch_id,
+        "new_epoch": receipt.epoch_id,
+        "first_receipt_id": receipt.receipt_id,
+        "retry_receipt_id": retry_receipt.receipt_id,
+        "retry_idempotent_replay": retry_receipt.idempotent_replay,
+        "retry_returns_same_receipt": retry_receipt.receipt_id == receipt.receipt_id,
+        "version_after_cutover": receipt.new_version,
+        "tombstone_version_before": receipt.tombstone_version_before,
+        "tombstone_version_after": receipt.tombstone_version_after,
+        "tombstone_version_preserved": receipt.tombstone_version_before
+        == receipt.tombstone_version_after
+        and receipt.tombstone_version_after > 0,
+        "snapshot_id": receipt.snapshot_id,
+        "search_snapshot_id": berry_search.snapshot_id,
+        "reconcile_snapshot_id": reconcile_receipt.snapshot_id,
+        "snapshot_locked_same": (
+            receipt.snapshot_id == berry_search.snapshot_id == reconcile_receipt.snapshot_id
+        ),
+        "inheritance_policy": receipt.inheritance_policy,
+        "inheritance_digest": receipt.inheritance_digest,
+        "carried_sku_ids": list(receipt.inheritance.carried_sku_ids) if receipt.inheritance else [],
+        "released_sku_ids": list(receipt.inheritance.released_sku_ids) if receipt.inheritance else [],
+        "decisions": [decision.to_dict() for decision in receipt.inheritance.decisions]
+        if receipt.inheritance
+        else [],
+        "berry_search_hits": [hit.sku_id for hit in berry_search.hits],
+        "fish_search_hits": [hit.sku_id for hit in fish_search.hits],
+        "fish_suppressed_revoked_count": fish_search.suppressed_revoked_count,
+        "reconcile_status": reconcile_receipt.status,
+        "reconcile_signature_verified": app.reconciler.verify_receipt_signature(reconcile_receipt),
+        "activation_receipt_signature_verified": verify_activation_receipt_signature(receipt),
+    }
+
+
+def _open_app(db_path: str, segment_dir: str, config_path: str | None) -> LedgerApplication:
+    cfg = load_depot_config(config_path)
+    store = EpochLedgerStore(db_path=db_path, segment_dir=segment_dir, config=cfg)
+    return LedgerApplication(store)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fresh_index_ledger",
@@ -242,8 +426,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run clean end-to-end demonstration pipeline")
     sub.add_parser("degraded", help="Run dirty-stream and guard verification scenario")
+    sub.add_parser(
+        "cutover-demo",
+        help="Run cross-generation cancellation inheritance cutover with receipt replay and snapshot lock",
+    )
 
-    for name in ("publish", "revoke", "rollback", "reconcile"):
+    for name in ("publish", "activate", "revoke", "rollback", "reconcile"):
         cmd = sub.add_parser(name, help=f"Execute {name} operation from JSON payload file")
         cmd.add_argument("--db", required=True, help="Path to SQLite WAL ledger database")
         cmd.add_argument("--segments", required=True, help="Directory for immutable JSON segments")
@@ -270,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
         result = run_demo_scenario()
     elif args.command == "degraded":
         result = run_degraded_scenario()
+    elif args.command == "cutover-demo":
+        result = run_cutover_demo()
     elif args.command == "search":
         app = _open_app(args.db, args.segments, args.config)
         result = app.handle_search(

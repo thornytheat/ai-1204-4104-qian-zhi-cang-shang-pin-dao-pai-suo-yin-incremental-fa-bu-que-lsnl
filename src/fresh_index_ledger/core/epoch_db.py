@@ -75,6 +75,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "price_drift_tolerance_cents": 5,
         "shelf_life_drift_minutes": 15,
     },
+    "epoch_cutover": {
+        # System-adjudicated cross-generation cancellation inheritance (TRAP-57):
+        # carry unresolved old-gen revoked tombstones by default; release a SKU only
+        # when the verified new batch snapshot carries strictly newer, above-floor stock.
+        "cross_generation_policy": "adjudicate",
+        "carry_unresolved_revocations": True,
+        "release_on_newer_batch_replenishment": True,
+    },
     "cache": {
         "max_entries_per_depot": 128,
     },
@@ -268,7 +276,31 @@ CREATE TABLE IF NOT EXISTS reconciliation_receipts (
     payload_json TEXT NOT NULL,
     created_ts TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS epoch_activation_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    depot_id TEXT NOT NULL,
+    epoch_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    request_fingerprint TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL DEFAULT '',
+    receipt_signature TEXT NOT NULL DEFAULT '',
+    receipt_json TEXT NOT NULL,
+    first_activated_ts TEXT NOT NULL,
+    created_ts TEXT NOT NULL,
+    UNIQUE(depot_id, epoch_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_activation_receipts_depot_epoch
+    ON epoch_activation_receipts (depot_id, epoch_id);
 """
+
+#: Columns added to older ``sku_tombstones`` tables by the cross-generation cutover feature.
+_TOMBSTONE_PROVENANCE_COLUMNS: dict[str, str] = {
+    "inherited_from_epoch_id": "TEXT",
+    "adjudication_basis": "TEXT",
+}
 
 
 class EpochLedgerStore:
@@ -281,6 +313,7 @@ class EpochLedgerStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.segment_dir.mkdir(parents=True, exist_ok=True)
         self._init_schema()
+        self._migrate_schema()
 
     def connect(self) -> sqlite3.Connection:
         """Open a SQLite connection configured for WAL mode and strict concurrency."""
@@ -295,6 +328,22 @@ class EpochLedgerStore:
     def _init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+
+    def _migrate_schema(self) -> None:
+        """Add cutover provenance columns to databases created by earlier snapshots."""
+        conn = self.connect()
+        try:
+            existing = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(sku_tombstones)").fetchall()
+            }
+            for column, column_type in _TOMBSTONE_PROVENANCE_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(
+                        f"ALTER TABLE sku_tombstones ADD COLUMN {column} {column_type}"
+                    )
+        finally:
+            conn.close()
 
     @contextlib.contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:

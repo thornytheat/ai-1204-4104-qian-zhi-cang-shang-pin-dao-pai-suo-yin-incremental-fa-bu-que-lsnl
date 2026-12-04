@@ -31,6 +31,11 @@
     "price_drift_tolerance_cents": 5,
     "shelf_life_drift_minutes": 15
   },
+  "epoch_cutover": {
+    "cross_generation_policy": "adjudicate",
+    "carry_unresolved_revocations": true,
+    "release_on_newer_batch_replenishment": true
+  },
   "cache": {
     "max_entries_per_depot": 128
   }

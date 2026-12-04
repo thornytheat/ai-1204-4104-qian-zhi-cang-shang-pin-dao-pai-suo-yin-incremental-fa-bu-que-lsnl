@@ -40,6 +40,8 @@ ROUTE_SPEC: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL readiness probe"},
     {"method": "GET", "path": "/routes", "summary": "List available diagnostic and operational endpoints"},
     {"method": "POST", "path": "/api/publish", "summary": "Validate SKU deltas, build segment, and atomically switch epoch"},
+    {"method": "POST", "path": "/api/activate", "summary": "Activate a registered segment epoch with cross-gen tombstone inheritance and idempotent receipt replay"},
+    {"method": "GET", "path": "/api/snapshot", "summary": "Lock and return the consistent epoch snapshot id (pointer, segment, revoked tombstones)"},
     {"method": "POST", "path": "/api/revoke", "summary": "Write stockout or order-cancel tombstones for active depot epoch"},
     {"method": "POST", "path": "/api/rollback", "summary": "Roll back depot epoch pointer and invalidate stale query caches"},
     {"method": "POST", "path": "/api/search", "summary": "Run multi-field BM25 + freshness rank fusion against live epoch"},
@@ -103,6 +105,7 @@ class LedgerApplication:
                 window_end_ts=window_end,
                 expected_version=expected_version,
                 committed_ts=cutoff_ts,
+                idempotency_key=payload.get("idempotency_key"),
             )
         )
         return {
@@ -110,6 +113,44 @@ class LedgerApplication:
             "segment": seg_result.to_dict(),
             "activation": activation.to_dict(),
         }
+
+    def handle_activate(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Activate an already-built/registered segment epoch at the generation switch entry.
+
+        The cutover executor adjudicates cross-generation cancellation inheritance, preserves
+        the monotonic tombstone version, and replays the signed receipt for same-batch retries.
+        """
+        window_obj = payload.get("epoch_window") or {}
+        window_start = str(window_obj.get("start_ts", payload.get("window_start_ts", "")))
+        window_end = str(window_obj.get("end_ts", payload.get("window_end_ts", "")))
+        candidate = EpochCandidate(
+            depot_id=str(payload["depot_id"]),
+            epoch_id=str(payload["epoch_id"]),
+            segment_id=str(payload["segment_id"]),
+            window_start_ts=window_start,
+            window_end_ts=window_end,
+            expected_version=int(payload.get("expected_version", 0)),
+            committed_ts=str(payload.get("committed_ts") or DeltaIngestService.now_utc_iso()),
+            idempotency_key=payload.get("idempotency_key"),
+        )
+        receipt = self.activator.activate_epoch(candidate)
+        return receipt.to_dict()
+
+    def handle_snapshot(self, query_params: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        """Return the pinned consistent snapshot descriptor for a depot."""
+        depot_id = str(query_params.get("depot_id", ""))
+        if not depot_id:
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": "ValueError",
+                "detail": "query parameter 'depot_id' is required",
+            }
+        snapshot = self.activator.lock_epoch_snapshot(depot_id)
+        if snapshot is None:
+            return int(HTTPStatus.UNPROCESSABLE_ENTITY), {
+                "error": "LedgerError",
+                "detail": f"No active epoch available for depot {depot_id}",
+            }
+        return int(HTTPStatus.OK), snapshot.to_dict()
 
     def handle_revoke(self, payload: dict[str, Any]) -> dict[str, Any]:
         depot_id = str(payload["depot_id"])
@@ -179,8 +220,12 @@ class LedgerApplication:
                 }
             if verb == "GET" and clean_path == "/routes":
                 return int(HTTPStatus.OK), {"routes": ROUTE_SPEC}
+            if verb == "GET" and clean_path == "/api/snapshot":
+                return self.handle_snapshot(query_params or {})
             if verb == "POST" and clean_path == "/api/publish":
                 return int(HTTPStatus.OK), self.handle_publish(payload)
+            if verb == "POST" and clean_path == "/api/activate":
+                return int(HTTPStatus.OK), self.handle_activate(payload)
             if verb == "POST" and clean_path == "/api/revoke":
                 return int(HTTPStatus.OK), self.handle_revoke(payload)
             if verb == "POST" and clean_path == "/api/rollback":

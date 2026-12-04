@@ -68,7 +68,7 @@ class ScoredSkuHit:
 
 @dataclass(frozen=True)
 class DepotSearchResponse:
-    """Search response with epoch fingerprint provenance, cache status, and empty-hit diagnostics."""
+    """Search response with epoch fingerprint provenance, cache status, snapshot id, and empty-hit diagnostics."""
 
     depot_id: str
     epoch_id: str
@@ -84,6 +84,8 @@ class DepotSearchResponse:
     suppressed_revoked_count: int
     suppressed_window_count: int
     fallback_skus: tuple[str, ...]
+    #: Content id of the single WAL snapshot (pointer + segment + tombstones) this result was computed from.
+    snapshot_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +95,7 @@ class DepotSearchResponse:
             "fingerprint": self.fingerprint,
             "cache_generation": self.cache_generation,
             "cache_hit": self.cache_hit,
+            "snapshot_id": self.snapshot_id,
             "query": self.query,
             "query_tokens": list(self.query_tokens),
             "hit_count": len(self.hits),

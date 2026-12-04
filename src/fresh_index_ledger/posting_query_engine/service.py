@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from fresh_index_ledger.core.epoch_db import (
@@ -11,8 +12,11 @@ from fresh_index_ledger.core.epoch_db import (
     canonical_sha256,
     format_iso_utc,
     parse_iso_utc,
+    read_segment_verified,
 )
+from fresh_index_ledger.epoch_activator.contracts import LockedEpochSnapshot
 from fresh_index_ledger.epoch_activator.service import EpochActivatorService
+from fresh_index_ledger.epoch_activator.snapshot import load_locked_epoch_snapshot
 from fresh_index_ledger.inverted_segmenter.service import InvertedSegmentService
 from fresh_index_ledger.stockout_revoker.service import StockoutRevokerService
 
@@ -139,6 +143,7 @@ class PostingQueryService:
             fingerprint=payload["fingerprint"],
             cache_generation=int(payload["cache_generation"]),
             cache_hit=True,
+            snapshot_id=str(payload.get("snapshot_id", "")),
             query=payload["query"],
             query_tokens=tuple(payload.get("query_tokens", ())),
             hits=hits,
@@ -149,34 +154,50 @@ class PostingQueryService:
             fallback_skus=tuple(payload.get("fallback_skus", ())),
         )
 
-    def search_depot(self, request: DepotSearchRequest) -> DepotSearchResponse:
-        """Query the depot's active epoch, respecting tombstones and rollback cache invalidation."""
+    def search_depot(
+        self,
+        request: DepotSearchRequest,
+        snapshot: LockedEpochSnapshot | None = None,
+    ) -> DepotSearchResponse:
+        """Query the depot's active epoch against one pinned WAL snapshot, respecting tombstones and cache.
+
+        When ``snapshot`` is supplied (e.g. a shared ``pinned_epoch_snapshot`` context used by a
+        paired reconciliation call), the search reuses that exact snapshot; otherwise one is
+        acquired so pointer, segment catalog row, and tombstone set cannot interleave with a cutover.
+        """
         norm_ts = format_iso_utc(parse_iso_utc(request.query_ts))
-        pointer = self._epochs.get_active_pointer(request.depot_id)
-        if pointer is None:
+        if snapshot is None:
+            snapshot = load_locked_epoch_snapshot(self.store, request.depot_id)
+        if snapshot is None:
             raise LedgerError(f"No active epoch available for depot {request.depot_id}")
+        if snapshot.depot_id != request.depot_id:
+            raise LedgerError(
+                f"Snapshot depot {snapshot.depot_id} does not match request depot {request.depot_id}"
+            )
 
         cache_key = self._build_cache_key(request, norm_ts)
         if request.use_cache:
             cached = self._lookup_cache(
                 depot_id=request.depot_id,
                 cache_key=cache_key,
-                epoch_id=pointer.active_epoch_id,
-                tombstone_version=pointer.tombstone_version,
-                cache_generation=pointer.cache_generation,
-                fingerprint=pointer.fingerprint,
+                epoch_id=snapshot.epoch_id,
+                tombstone_version=snapshot.tombstone_version,
+                cache_generation=snapshot.cache_generation,
+                fingerprint=snapshot.fingerprint,
             )
             if cached is not None:
                 return self._hydrate_cached_response(cached)
 
-        segment_payload = self._segments.load_segment_payload(pointer.active_segment_id)
-        tombstone_set = self._revoker.get_active_tombstones(request.depot_id, pointer.active_epoch_id)
+        segment_payload = read_segment_verified(
+            Path(snapshot.segment_path), snapshot.segment_sha256
+        )
+        revoked_sku_ids = snapshot.revoked_sku_ids
         query_tokens = InvertedSegmentService.tokenize_query_text(request.query)
 
         hits, zero_reason, revoked_cnt, window_cnt, fallbacks = score_and_fuse_segment(
             segment_payload=segment_payload,
             query_tokens=query_tokens,
-            revoked_skus=tombstone_set.revoked_sku_ids,
+            revoked_skus=revoked_sku_ids,
             query_ts=norm_ts,
             top_k=request.top_k,
             config=self.store.config,
@@ -184,11 +205,12 @@ class PostingQueryService:
         )
         response = DepotSearchResponse(
             depot_id=request.depot_id,
-            epoch_id=pointer.active_epoch_id,
-            segment_id=pointer.active_segment_id,
-            fingerprint=pointer.fingerprint,
-            cache_generation=pointer.cache_generation,
+            epoch_id=snapshot.epoch_id,
+            segment_id=snapshot.segment_id,
+            fingerprint=snapshot.fingerprint,
+            cache_generation=snapshot.cache_generation,
             cache_hit=False,
+            snapshot_id=snapshot.snapshot_id,
             query=request.query,
             query_tokens=tuple(query_tokens),
             hits=hits,
@@ -202,10 +224,10 @@ class PostingQueryService:
             self._store_cache(
                 depot_id=request.depot_id,
                 cache_key=cache_key,
-                epoch_id=pointer.active_epoch_id,
-                tombstone_version=pointer.tombstone_version,
-                cache_generation=pointer.cache_generation,
-                fingerprint=pointer.fingerprint,
+                epoch_id=snapshot.epoch_id,
+                tombstone_version=snapshot.tombstone_version,
+                cache_generation=snapshot.cache_generation,
+                fingerprint=snapshot.fingerprint,
                 response=response,
                 stored_ts=norm_ts,
             )

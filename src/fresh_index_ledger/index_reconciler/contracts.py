@@ -62,6 +62,8 @@ class ReconciliationReceipt:
     status: str
     discrepancies: tuple[SkuDiscrepancy, ...]
     receipt_signature: str
+    #: Content id of the single WAL snapshot (pointer + segment + tombstones) reconciled against.
+    snapshot_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +80,7 @@ class ReconciliationReceipt:
             "status": self.status,
             "discrepancies": [item.to_dict() for item in self.discrepancies],
             "receipt_signature": self.receipt_signature,
+            "snapshot_id": self.snapshot_id,
         }
 
 

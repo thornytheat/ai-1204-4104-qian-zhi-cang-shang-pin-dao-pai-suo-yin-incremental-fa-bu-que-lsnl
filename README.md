@@ -8,7 +8,7 @@
 
 1. `depot_delta_ingest`：校验前置仓 SKU 增量变更流，执行半开时间窗口 `[start, end)` 检查与未来时间戳/促销价泄漏隔离，按最大 `sequence_no` 去重并将异常记录写入隔离表。
 2. `inverted_segmenter`：基于中英文双语分词构建多字段倒排段，严格在快照截止时刻计算无未来泄漏的 BM25 IDF，并通过原子替换写盘与 SHA-256 摘要入库。
-3. `epoch_activator`：通过 SQLite `BEGIN IMMEDIATE` 事务完成仓级世代指针原子切换，校验活跃/预约世代区间重叠与 `expected_version` 乐观并发锁。
+3. `epoch_activator`：通过 SQLite `BEGIN IMMEDIATE` 事务完成仓级世代指针原子切换，校验活跃/预约世代区间重叠与 `expected_version` 乐观并发锁；切版时按 `cross_gen_tombstone_inheritance_v1` 裁定跨代未解除撤单的继承口径（旧撤单默认延续，仅新段内含严格更新且高于安全库存线的补货证据才放行），逐 SKU 交付依据与签名切换回执，延续 `tombstone_version` 不清零，同批激活重试幂等回放，并以统一 `snapshot_id` 锁定并发检索与对账快照。
 4. `stockout_revoker`：处理缺货与订单取消触发的近实时 SKU 墓碑写入、序列号保序去重、补货恢复以及向预约世代同步传播。
 5. `shard_rollback`：验证历史段完整性后原子回滚活跃世代，保留活跃缺货墓碑，强制清空该仓查询缓存并轮换缓存世代与仓指纹。
 6. `posting_query_engine`：执行多字段 BM25 饱和归一化 + 鲜度衰减 + RRF 融合排序，支持零命中与全量撤单诊断兜底及指纹级查询缓存。
@@ -27,6 +27,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ```bash
 PYTHONPATH=src python3 -m fresh_index_ledger.cli demo
 PYTHONPATH=src python3 -m fresh_index_ledger.cli degraded
+PYTHONPATH=src python3 -m fresh_index_ledger.cli cutover-demo
 ```
 
 ### 启动本地 HTTP API 服务

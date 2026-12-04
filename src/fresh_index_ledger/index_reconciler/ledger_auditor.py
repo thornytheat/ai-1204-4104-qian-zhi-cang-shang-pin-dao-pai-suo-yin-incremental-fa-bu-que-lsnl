@@ -50,8 +50,9 @@ def sign_reconciliation_body(
     revoked_count: int,
     status: str,
     discrepancies: tuple[SkuDiscrepancy, ...],
+    snapshot_id: str = "",
 ) -> str:
-    """Generate deterministic SHA-256 signature binding receipt counts, fingerprint, and diffs."""
+    """Generate deterministic SHA-256 signature binding receipt counts, fingerprint, snapshot, and diffs."""
     body = {
         "depot_id": depot_id,
         "epoch_id": epoch_id,
@@ -62,6 +63,7 @@ def sign_reconciliation_body(
         "physical_sellable_count": physical_sellable_count,
         "revoked_count": revoked_count,
         "status": status,
+        "snapshot_id": snapshot_id,
         "discrepancies": [d.to_dict() for d in discrepancies],
     }
     return canonical_sha256(body)
@@ -77,6 +79,7 @@ def reconcile_segment_against_wms(
     physical_truth: tuple[DepotInventoryTruth, ...],
     as_of_ts: str,
     config: dict[str, Any],
+    snapshot_id: str = "",
 ) -> ReconciliationReceipt:
     """Compare live visible inverted segment SKUs against front-depot physical WMS truth."""
     norm_ts = format_iso_utc(parse_iso_utc(as_of_ts))
@@ -174,6 +177,7 @@ def reconcile_segment_against_wms(
         revoked_count=len(revoked_skus),
         status=status,
         discrepancies=discrepancy_tuple,
+        snapshot_id=snapshot_id,
     )
     receipt_id = "rcp-" + signature[:16]
     return ReconciliationReceipt(
@@ -189,4 +193,5 @@ def reconcile_segment_against_wms(
         status=status,
         discrepancies=discrepancy_tuple,
         receipt_signature=signature,
+        snapshot_id=snapshot_id,
     )
